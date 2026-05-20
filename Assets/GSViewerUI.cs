@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
 using GaussianSplatting.Runtime;
@@ -8,6 +9,16 @@ using GaussianSplatting.Runtime;
 /// </summary>
 public class GSViewerUI : MonoBehaviour
 {
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct GpuSplatViewData
+    {
+        public Vector4 pos;
+        public Vector2 axis1;
+        public Vector2 axis2;
+        public uint color0;
+        public uint color1;
+    }
+
     [Header("3DGS References")]
     public GaussianSplatRenderer splatRenderer;
     public Camera mainCamera;
@@ -37,6 +48,12 @@ public class GSViewerUI : MonoBehaviour
     public Color debugCandidateColor = new Color(1f, 0.55f, 0f, 1f);
     public Color debugSelectedColor = Color.magenta;
     public Color debugSurfaceSegmentColor = Color.yellow;
+
+    [Header("2D Box Selection")]
+    public Color boxSelectionFillColor = new Color(1f, 1f, 0f, 0.18f);
+    public Color boxSelectionBorderColor = Color.yellow;
+    public float minBoxSelectionSize = 6f;
+
     private static readonly Color[] debugLabelColors =
     {
         new Color(1f, 0.55f, 0f, 1f),
@@ -52,6 +69,11 @@ public class GSViewerUI : MonoBehaviour
     // UI状态
     public bool IsPickMode => isPickMode;
     private bool isPickMode = false;
+    private bool isBoxSelectMode = false;
+    private bool isBoxSelecting;
+    private Vector2 boxSelectStart;
+    private Vector2 boxSelectEnd;
+    private string boxSelectText = "未框选";
     private int frameCount = 0;
     private float fps = 0f;
     private float fpsUpdateInterval = 0.5f;
@@ -150,6 +172,7 @@ public class GSViewerUI : MonoBehaviour
     {
         DrawPickScreenMarker();
         DrawPickDebugLabels();
+        DrawBoxSelectionOverlay();
 
         // 绘制控制面板
         controlWindowRect = GUI.Window(0, controlWindowRect, DrawControlWindow, "3DGS 查看器");
@@ -174,13 +197,40 @@ public class GSViewerUI : MonoBehaviour
         }
         GUI.color = Color.white;
 
+        GUI.color = isBoxSelectMode ? Color.green : Color.white;
+        if (GUILayout.Button(isBoxSelectMode ? "● 框选中 (拖拽场景)" : "2D框选高亮", GUILayout.Height(30)))
+        {
+            ToggleBoxSelectMode();
+        }
+        GUI.color = Color.white;
+
+        if (GUILayout.Button("清除高亮", GUILayout.Height(24)))
+        {
+            ClearSelectionHighlight();
+        }
+
+        GUILayout.Label($"框选: {boxSelectText}");
+
         showPickDebug = GUILayout.Toggle(showPickDebug, "显示拾取调试: 射线/候选高斯/数值");
 
         if (pixelPicker != null)
         {
             GUILayout.Space(5);
-            GUILayout.Label($"Surface Alpha: {pixelPicker.surfaceAlpha:F2}");
-            pixelPicker.surfaceAlpha = GUILayout.HorizontalSlider(pixelPicker.surfaceAlpha, 0f, 1f, GUILayout.Height(20));
+            GUILayout.Label("选点模式");
+            bool pointCloudMode = pixelPicker.pickMode == GsPixelPicker.PickMode.PointCloudCenter;
+            bool newPointCloudMode = GUILayout.Toggle(pointCloudMode, "点云中心选点（忽略椭球/透明混合）");
+            pixelPicker.pickMode = newPointCloudMode ? GsPixelPicker.PickMode.PointCloudCenter : GsPixelPicker.PickMode.RenderContribution;
+
+            if (pixelPicker.pickMode == GsPixelPicker.PickMode.RenderContribution)
+            {
+                GUILayout.Label($"Surface Alpha: {pixelPicker.surfaceAlpha:F2}");
+                pixelPicker.surfaceAlpha = GUILayout.HorizontalSlider(pixelPicker.surfaceAlpha, 0f, 1f, GUILayout.Height(20));
+            }
+            else
+            {
+                GUILayout.Label($"Ray Max Dist: {pixelPicker.pointCloudMaxRayDistance:F3}");
+                pixelPicker.pointCloudMaxRayDistance = GUILayout.HorizontalSlider(pixelPicker.pointCloudMaxRayDistance, 0.001f, 0.5f, GUILayout.Height(20));
+            }
         }
 
         if (isPickMode)
@@ -459,6 +509,12 @@ public class GSViewerUI : MonoBehaviour
 
     void HandleMouseInput()
     {
+        if (isBoxSelectMode)
+        {
+            HandleBoxSelectInput();
+            return;
+        }
+
         // 点选模式下的点击处理
         if (isPickMode && Input.GetMouseButtonDown(0))
         {
@@ -468,6 +524,37 @@ public class GSViewerUI : MonoBehaviour
 
             QueuePickPoint(Input.mousePosition);
         }
+    }
+
+    void HandleBoxSelectInput()
+    {
+        if (Input.GetMouseButtonDown(0))
+        {
+            if (IsMouseOverUiWindow())
+                return;
+
+            isBoxSelecting = true;
+            boxSelectStart = Input.mousePosition;
+            boxSelectEnd = boxSelectStart;
+        }
+
+        if (isBoxSelecting && Input.GetMouseButton(0))
+            boxSelectEnd = Input.mousePosition;
+
+        if (!isBoxSelecting || !Input.GetMouseButtonUp(0))
+            return;
+
+        boxSelectEnd = Input.mousePosition;
+        isBoxSelecting = false;
+        Rect rect = BuildScreenRect(boxSelectStart, boxSelectEnd);
+        if (rect.width < minBoxSelectionSize || rect.height < minBoxSelectionSize)
+        {
+            boxSelectText = "框太小";
+            statusText = "框选范围太小";
+            return;
+        }
+
+        StartCoroutine(SelectSplatsInRectAfterFrame(rect));
     }
 
     void QueuePickPoint(Vector2 mousePos)
@@ -515,6 +602,97 @@ public class GSViewerUI : MonoBehaviour
         }
     }
 
+    System.Collections.IEnumerator SelectSplatsInRectAfterFrame(Rect screenRect)
+    {
+        yield return new WaitForEndOfFrame();
+        SelectSplatsInScreenRect(screenRect);
+    }
+
+    void SelectSplatsInScreenRect(Rect screenRect)
+    {
+        if (splatRenderer == null || mainCamera == null || splatRenderer.GpuView == null || splatRenderer.splatCount <= 0)
+        {
+            boxSelectText = "渲染器未就绪";
+            statusText = "框选失败: 渲染器未就绪";
+            return;
+        }
+
+        int count = Mathf.Min(splatRenderer.splatCount, splatRenderer.GpuView.count);
+        var viewData = new GpuSplatViewData[count];
+        splatRenderer.GpuView.GetData(viewData, 0, 0, count);
+
+        Rect cameraRect = mainCamera.pixelRect;
+        Vector2 screenSize = new Vector2(mainCamera.pixelWidth, mainCamera.pixelHeight);
+        bool flipY = pixelPicker == null || pixelPicker.flipYForBackbuffer;
+        var selected = new List<int>();
+
+        for (int i = 0; i < count; i++)
+        {
+            Vector4 pos = viewData[i].pos;
+            if (pos.w <= 0f)
+                continue;
+
+            Vector2 centerNdc = new Vector2(pos.x / pos.w, pos.y / pos.w);
+            if (flipY)
+                centerNdc.y = -centerNdc.y;
+
+            Vector2 normalized = centerNdc * 0.5f + Vector2.one * 0.5f;
+            Vector2 screen = new Vector2(normalized.x * screenSize.x, normalized.y * screenSize.y) + cameraRect.position;
+            if (screenRect.Contains(screen))
+                selected.Add(i);
+        }
+
+        ClearPickDebugState();
+        splatRenderer.DebugHighlightSplats(selected);
+        boxSelectText = $"高亮 {selected.Count:N0} / {count:N0}";
+        statusText = selected.Count > 0 ? $"框选高亮 {selected.Count:N0} 个高斯" : "框选未命中";
+    }
+
+    Rect BuildScreenRect(Vector2 a, Vector2 b)
+    {
+        float minX = Mathf.Min(a.x, b.x);
+        float maxX = Mathf.Max(a.x, b.x);
+        float minY = Mathf.Min(a.y, b.y);
+        float maxY = Mathf.Max(a.y, b.y);
+        return Rect.MinMaxRect(minX, minY, maxX, maxY);
+    }
+
+    Rect ScreenRectToGuiRect(Rect screenRect)
+    {
+        return new Rect(screenRect.xMin, Screen.height - screenRect.yMax, screenRect.width, screenRect.height);
+    }
+
+    void DrawBoxSelectionOverlay()
+    {
+        if (!isBoxSelecting)
+            return;
+
+        Rect guiRect = ScreenRectToGuiRect(BuildScreenRect(boxSelectStart, boxSelectEnd));
+        Color prev = GUI.color;
+        GUI.color = boxSelectionFillColor;
+        GUI.DrawTexture(guiRect, Texture2D.whiteTexture);
+        GUI.color = boxSelectionBorderColor;
+        DrawRectBorder(guiRect, 2f);
+        GUI.color = prev;
+    }
+
+    void DrawRectBorder(Rect rect, float thickness)
+    {
+        GUI.DrawTexture(new Rect(rect.xMin, rect.yMin, rect.width, thickness), Texture2D.whiteTexture);
+        GUI.DrawTexture(new Rect(rect.xMin, rect.yMax - thickness, rect.width, thickness), Texture2D.whiteTexture);
+        GUI.DrawTexture(new Rect(rect.xMin, rect.yMin, thickness, rect.height), Texture2D.whiteTexture);
+        GUI.DrawTexture(new Rect(rect.xMax - thickness, rect.yMin, thickness, rect.height), Texture2D.whiteTexture);
+    }
+
+    void ClearSelectionHighlight()
+    {
+        ClearDebugCandidateMarkers();
+        if (splatRenderer != null)
+            splatRenderer.DebugClearHighlightedSplats();
+        boxSelectText = "已清除";
+        statusText = "高亮已清除";
+    }
+
     string BuildPickResultText(GsPixelPicker.PickResult pick, Vector2 mousePos)
     {
         var sb = new StringBuilder();
@@ -525,8 +703,16 @@ public class GSViewerUI : MonoBehaviour
         sb.AppendLine($"Alpha: {pick.alpha:F3}  屏幕贡献: {pick.contribution:F3}  置信: {pick.confidence:F3}");
         sb.AppendLine($"Depth: {pick.depth:F3}");
         sb.AppendLine($"屏幕: ({mousePos.x:F0}, {mousePos.y:F0})  Pick: ({pick.pickPixel.x:F0}, {pick.pickPixel.y:F0})");
-        sb.AppendLine("选择方式: 使用当前帧渲染数据，按点击像素的可见贡献选择候选，并用 surfaceAlpha 加权深度投回点击射线。");
-        sb.AppendLine("可视化对应: 青线=整条射线，黄线=到最终测距点；彩球/标签 #N 在射线上对应候选深度；点云本体洋红高亮为对应 Gaussian center。");
+        if (pick.mode == GsPixelPicker.PickMode.PointCloudCenter)
+        {
+            sb.AppendLine("选择方式: 点云中心选点，忽略高斯椭球、alpha 和透明混合，直接选择距离点击射线最近的 Gaussian center。");
+            sb.AppendLine("可视化对应: 青线=整条射线，黄线=到最终 center；彩球/标签 #N 直接位于 Gaussian center。");
+        }
+        else
+        {
+            sb.AppendLine("选择方式: 使用当前帧渲染数据，按点击像素的可见贡献选择候选，并用 surfaceAlpha 加权深度投回点击射线。");
+            sb.AppendLine("可视化对应: 青线=整条射线，黄线=到最终测距点；彩球/标签 #N 在射线上对应候选深度；点云本体洋红高亮为对应 Gaussian center。");
+        }
         sb.AppendLine();
         sb.AppendLine(pick.selectionReason);
         sb.AppendLine();
@@ -618,7 +804,7 @@ public class GSViewerUI : MonoBehaviour
                 mr.material.color = candidate.selected ? debugSelectedColor : DebugLabelColor(candidate.ordinal);
             }
 
-            anchor.transform.position = ProjectCandidateDepthOntoPickRay(candidate.linearDepth);
+            anchor.transform.position = CandidateDebugPosition(pick, candidate);
             float scale = candidate.selected ? debugMarkerScale * 1.6f : debugMarkerScale;
             anchor.transform.localScale = Vector3.one * scale;
             debugLabelAnchors.Add(anchor);
@@ -676,6 +862,14 @@ public class GSViewerUI : MonoBehaviour
         debugSurfaceLine.SetPosition(0, rayStart);
         debugSurfaceLine.SetPosition(1, pick.worldPosition);
         debugSurfaceLine.enabled = true;
+    }
+
+    Vector3 CandidateDebugPosition(GsPixelPicker.PickResult pick, GsPixelPicker.DebugCandidate candidate)
+    {
+        if (pick.mode == GsPixelPicker.PickMode.PointCloudCenter)
+            return candidate.splatCenterWorld;
+
+        return ProjectCandidateDepthOntoPickRay(candidate.linearDepth);
     }
 
     Vector3 ProjectCandidateDepthOntoPickRay(float linearDepth)
@@ -786,7 +980,7 @@ public class GSViewerUI : MonoBehaviour
 
         foreach (var candidate in pick.candidates)
         {
-            Vector3 screen = mainCamera.WorldToScreenPoint(ProjectCandidateDepthOntoPickRay(candidate.linearDepth));
+            Vector3 screen = mainCamera.WorldToScreenPoint(CandidateDebugPosition(pick, candidate));
             if (screen.z <= 0f)
                 continue;
 
@@ -817,8 +1011,24 @@ public class GSViewerUI : MonoBehaviour
     void TogglePickMode()
     {
         isPickMode = !isPickMode;
+        if (isPickMode)
+        {
+            isBoxSelectMode = false;
+            isBoxSelecting = false;
+        }
         statusText = isPickMode ? "点选模式:点击场景" : "普通模式";
         pickResultText = "等待点击...";
+    }
+
+    void ToggleBoxSelectMode()
+    {
+        isBoxSelectMode = !isBoxSelectMode;
+        if (isBoxSelectMode)
+        {
+            isPickMode = false;
+            isBoxSelecting = false;
+        }
+        statusText = isBoxSelectMode ? "框选模式:拖拽场景区域" : "普通模式";
     }
 
     void ResetCameraView()

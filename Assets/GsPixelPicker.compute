@@ -14,8 +14,12 @@ float4 _VecScreenParams;
 float3 _CameraWorldPos;
 float3 _CameraForward;
 float2 _PickPixel;
+float3 _PickRayOrigin;
+float3 _PickRayDir;
+float _PointCloudMaxRayDistance;
 float _PickAlphaCutoff;
 float _PickSurfaceAlpha;
+uint _PickMode;
 uint _PickFlipY;
 uint _SplatCount;
 uint _NeighborhoodRadius;
@@ -200,6 +204,67 @@ bool EvaluateCandidatePixel(float2 candidatePixel, bool recordCandidates, out Ca
     return found;
 }
 
+bool EvaluatePointCloudCenterPick(out CandidatePick best)
+{
+    best = (CandidatePick)0;
+    best.pixel = _PickPixel;
+    best.selectedCandidateOrdinal = 0;
+
+    float maxRayDistance = max(_PointCloudMaxRayDistance, 0.0);
+    float bestDistance = 3.402823466e+38;
+    float bestRayT = 3.402823466e+38;
+    uint candidateCount = 0;
+    bool found = false;
+
+    float3 rayDir = normalize(_PickRayDir);
+
+    for (uint idx = 0; idx < _SplatCount; ++idx)
+    {
+        float3 localPos = LoadSplatPos(idx);
+        float3 centerWorld = mul(_MatrixObjectToWorld, float4(localPos, 1.0)).xyz;
+        float3 toCenter = centerWorld - _PickRayOrigin;
+        float rayT = dot(toCenter, rayDir);
+        if (rayT < 0.0)
+            continue;
+
+        float3 closest = _PickRayOrigin + rayDir * rayT;
+        float rayDistance = length(centerWorld - closest);
+        if (maxRayDistance > 0.0 && rayDistance > maxRayDistance)
+            continue;
+
+        candidateCount++;
+        if (rayDistance > bestDistance || (rayDistance == bestDistance && rayT >= bestRayT))
+            continue;
+
+        float linearDepth = dot(centerWorld - _CameraWorldPos, _CameraForward);
+        bestDistance = rayDistance;
+        bestRayT = rayT;
+        best.surfaceWorld = centerWorld;
+        best.splatCenterWorld = centerWorld;
+        best.splatIndex = idx;
+        best.sortedIndex = idx;
+        best.surfaceDepth = linearDepth;
+        best.splatDepth = rayDistance;
+        best.alpha = 1.0;
+        best.contribution = 1.0 / max(rayDistance, 1e-5);
+        best.contributionSum = rayDistance;
+        best.accumulatedAlpha = 1.0;
+        best.confidence = maxRayDistance > 0.0 ? saturate(1.0 - rayDistance / maxRayDistance) : 1.0 / (1.0 + rayDistance);
+        found = true;
+    }
+
+    best.totalCandidateCount = candidateCount;
+
+    if (found)
+    {
+        RecordDebugCandidate(0, best.splatIndex, best.sortedIndex, best.splatCenterWorld, best.surfaceDepth,
+                             best.alpha, best.contribution, 0.0, 1.0, 1.0, float2(0, 0), -bestDistance);
+        _PickCandidates[0] = float4((float)candidateCount, 0.0, maxRayDistance, bestDistance);
+    }
+
+    return found;
+}
+
 [numthreads(1,1,1)]
 void CSPickPixel(uint3 id : SV_DispatchThreadID)
 {
@@ -207,6 +272,21 @@ void CSPickPixel(uint3 id : SV_DispatchThreadID)
     ClearDebugCandidates();
 
     CandidatePick best;
+
+    if (_PickMode == 1)
+    {
+        bool pointFound = EvaluatePointCloudCenterPick(best);
+        if (!pointFound)
+            return;
+
+        _PickResult[0] = float4(best.surfaceWorld, 1.0);
+        _PickResult[1] = float4((float)best.splatIndex, (float)best.sortedIndex, best.pixel.x, best.pixel.y);
+        _PickResult[2] = float4(best.alpha, best.contribution, best.accumulatedAlpha, best.confidence);
+        _PickResult[3] = float4(best.surfaceDepth, best.splatDepth, best.contributionSum, 0.0);
+        _PickResult[4] = float4(best.splatCenterWorld, 1.0);
+        return;
+    }
+
     bool found = EvaluateCandidatePixel(_PickPixel, false, best);
 
     if (!found)

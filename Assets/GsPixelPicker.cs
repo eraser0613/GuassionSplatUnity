@@ -6,11 +6,20 @@ using GaussianSplatting.Runtime;
 
 public class GsPixelPicker : MonoBehaviour
 {
+    public enum PickMode
+    {
+        RenderContribution = 0,
+        PointCloudCenter = 1
+    }
+
     public Camera targetCamera;
     public GaussianSplatRenderer splatRenderer;
     public ComputeShader pickCompute;
 
     [Header("Picking")]
+    public PickMode pickMode = PickMode.RenderContribution;
+    [Tooltip("Point-cloud mode only: maximum world-space distance from the click ray to a Gaussian center.")]
+    public float pointCloudMaxRayDistance = 0.05f;
     [Tooltip("Search this many pixels around the click when the exact pixel has no confident contribution.")]
     [Range(0, 4)] public int neighborhoodRadius = 1;
     [Tooltip("Minimum per-splat alpha considered visible by the picker. Rendering discards below 1/255.")]
@@ -54,6 +63,7 @@ public class GsPixelPicker : MonoBehaviour
     public struct PickResult
     {
         public bool hit;
+        public PickMode mode;
         public Vector2 inputPixel;
         public Vector2 pickPixel;
         public Vector3 worldPosition;
@@ -108,6 +118,7 @@ public class GsPixelPicker : MonoBehaviour
         result = new PickResult
         {
             hit = false,
+            mode = pickMode,
             inputPixel = pixel,
             pickPixel = pixel,
             splatIndex = -1,
@@ -162,7 +173,13 @@ public class GsPixelPicker : MonoBehaviour
         pickCompute.SetInt("_SplatCount", splatRenderer.splatCount);
         pickCompute.SetInt("_NeighborhoodRadius", Mathf.Clamp(neighborhoodRadius, 0, 4));
         pickCompute.SetInt("_MaxDebugCandidates", candidateBufferCapacity);
+        pickCompute.SetInt("_PickMode", (int)pickMode);
         pickCompute.SetVector("_PickPixel", new Vector4(pickPixel.x, pickPixel.y, 0, 0));
+        Ray pickRay = targetCamera.ScreenPointToRay(pixel);
+        Vector3 rayDir = pickRay.direction.normalized;
+        pickCompute.SetVector("_PickRayOrigin", new Vector4(pickRay.origin.x, pickRay.origin.y, pickRay.origin.z, 0f));
+        pickCompute.SetVector("_PickRayDir", new Vector4(rayDir.x, rayDir.y, rayDir.z, 0f));
+        pickCompute.SetFloat("_PointCloudMaxRayDistance", Mathf.Max(pointCloudMaxRayDistance, 0.0f));
         pickCompute.SetFloat("_PickAlphaCutoff", Mathf.Max(alphaCutoff, 0.0f));
         pickCompute.SetFloat("_PickSurfaceAlpha", Mathf.Clamp(surfaceAlpha, alphaCutoff, 0.95f));
         pickCompute.SetInt("_PickFlipY", flipYForBackbuffer ? 1 : 0);
@@ -196,12 +213,13 @@ public class GsPixelPicker : MonoBehaviour
         result.confidence = data[2].w;
         result.depth = data[3].x;
         result.candidateContributionSum = data[3].z;
-        result.worldPosition = ProjectLinearDepthOntoPickRay(result.pickPixel + targetCamera.pixelRect.position, result.depth);
+        if (pickMode == PickMode.RenderContribution)
+            result.worldPosition = ProjectLinearDepthOntoPickRay(result.pickPixel + targetCamera.pixelRect.position, result.depth);
         ReadDebugCandidates(ref result);
         result.selectionReason = BuildSelectionReason(result);
         result.diagnostic =
-            $"Hit splat={result.splatIndex}, sorted={result.sortedIndex}, input={Format(pixel)}, pick={Format(result.pickPixel)}, " +
-            $"center={result.splatCenterWorld}, surfacePoint={result.worldPosition}, surfaceAlpha={surfaceAlpha:F2}, " +
+            $"Hit mode={pickMode}, splat={result.splatIndex}, sorted={result.sortedIndex}, input={Format(pixel)}, pick={Format(result.pickPixel)}, " +
+            $"center={result.splatCenterWorld}, pickedPoint={result.worldPosition}, surfaceAlpha={surfaceAlpha:F2}, pointRayMax={pointCloudMaxRayDistance:F3}, " +
             $"alpha={result.alpha:F4}, contribution={result.contribution:F4}, accum={result.accumulatedAlpha:F4}, confidence={result.confidence:F3}, depth={result.depth:F4}. " +
             $"candidates={result.totalCandidateCount}, shown={result.candidates.Length}. {result.selectionReason}. " +
             coordDiagnostic;
@@ -271,6 +289,14 @@ public class GsPixelPicker : MonoBehaviour
 
     string BuildSelectionReason(PickResult result)
     {
+        if (result.mode == PickMode.PointCloudCenter)
+        {
+            if (result.candidates == null || result.candidates.Length == 0)
+                return "点云中心模式：没有记录到候选点";
+
+            return $"点云中心模式：忽略高斯椭球、alpha 和透明混合，直接选择距离点击射线最近的 Gaussian center；返回点就是该 center。最大允许射线距离={pointCloudMaxRayDistance:F3}";
+        }
+
         if (result.candidates == null || result.candidates.Length == 0)
             return "没有记录到候选列表";
 
