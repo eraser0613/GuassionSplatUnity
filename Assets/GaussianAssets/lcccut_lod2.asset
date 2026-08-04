@@ -28,4 +28,7 @@ MonoBehaviour:
   m_OtherData: {fileID: 4900000, guid: 288783fc8458be54fad9be2baf7e553d, type: 3}
   m_SHData: {fileID: 4900000, guid: 65806841ffb8e054590118da8ae22024, type: 3}
   m_ChunkData: {fileID: 4900000, guid: db60dd1ee4356bc43bc55d08ee2d113e, type: 3}
+  m_NormalData: {fileID: 4900000, guid: 8290fb75812dff345abfc31faf668187, type: 3}
+  m_AlbedoData: {fileID: 4900000, guid: 478f1dac4c71f024180ccd7a5cd59369, type: 3}
+  m_MaterialData: {fileID: 4900000, guid: 58c67c96ee03b6440ba70268091a19e9, type: 3}
   m_Cameras: []

@@ -1,7 +1,10 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
+using UnityEngine.Rendering;
 using GaussianSplatting.Runtime;
 
 /// <summary>
@@ -27,9 +30,15 @@ public class GSViewerUI : MonoBehaviour
     [Header("Training")]
     public TrainingClient trainingClient;
 
+    [Header("Capture")]
+    public int captureImageWidth = 1600;
+    public int captureImageHeight = 1200;
+    public string captureOutputDirectory = "";
+
     [Header("Camera Settings")]
     public float cameraMoveSpeed = 2f;
     public float cameraRotateSpeed = 90f;
+    [Min(0.001f)] public float cameraPanSpeed = 0.05f;
     public float cameraSpeedBoostMultiplier = 3f;
     [Range(1f, 89f)] public float cameraPitchLimit = 85f;
 
@@ -68,6 +77,7 @@ public class GSViewerUI : MonoBehaviour
 
     // UI状态
     public bool IsPickMode => isPickMode;
+    public bool CameraRoamEnabled { get; set; } = true;
     private bool isPickMode = false;
     private bool isBoxSelectMode = false;
     private bool isBoxSelecting;
@@ -90,6 +100,8 @@ public class GSViewerUI : MonoBehaviour
     // UI窗口位置
     private Rect controlWindowRect = new Rect(10, 10, 220, 660);
     private Rect infoWindowRect = new Rect(Screen.width - 430, 10, 420, 520);
+    private Rect externalUiRect;
+    private bool hasExternalUiRect;
 
     // 相机控制
     private Vector3 cameraResetPosition = new Vector3(0, 0, -5);
@@ -97,6 +109,7 @@ public class GSViewerUI : MonoBehaviour
     private float cameraYaw;
     private float cameraPitch;
     private bool isMouseLooking;
+    private bool isMousePanning;
 
     private GameObject pickMarker;
     private Vector2? lastPickScreenPixel;
@@ -250,7 +263,16 @@ public class GSViewerUI : MonoBehaviour
             ResetCameraView();
         }
 
-        GUILayout.Label("右键拖动旋转，WASD移动，Q/E升降", GUI.skin.label);
+        GUILayout.Label(CameraRoamEnabled
+            ? "自由相机模式: 右键旋转，中键平移，WASD移动"
+            : "车辆模式: 主相机移动已暂停", GUI.skin.label);
+
+        GUILayout.Space(10);
+
+        // === 当前位姿采集 ===
+        GUILayout.Label("位姿+图像采集", GUI.skin.box);
+        GUILayout.Space(5);
+        DrawCaptureControls();
 
         GUILayout.Space(10);
 
@@ -410,9 +432,12 @@ public class GSViewerUI : MonoBehaviour
         // 使用说明
         GUILayout.Label("操作说明:", GUI.skin.box);
         GUILayout.Label("右键拖动: 旋转视角");
+        GUILayout.Label("中键拖动: 平移视角");
         GUILayout.Label("W/A/S/D: 前后左右移动");
         GUILayout.Label("Q/E: 下降/上升");
         GUILayout.Label("Left Shift: 加速移动");
+        GUILayout.Label("Tab: 自由相机 / 车辆驾驶模式");
+        GUILayout.Label("车辆模式: W/S前后，A/D转向，Space制动");
         GUILayout.Label("点选测距: 左键点击场景");
         GUILayout.Label("调试: 彩球在射线上；点云本体高亮为 Gaussian center");
         GUILayout.Label("重置视角: 回到初始位置");
@@ -421,6 +446,108 @@ public class GSViewerUI : MonoBehaviour
 
         // 允许窗口拖动
         GUI.DragWindow();
+    }
+
+    void DrawCaptureControls()
+    {
+        GUILayout.Label($"分辨率: {captureImageWidth} x {captureImageHeight}");
+
+        GUI.color = Color.green;
+        if (GUILayout.Button("记录当前位姿 + 图像", GUILayout.Height(32)))
+            CaptureCurrentPoseAndImage();
+        GUI.color = Color.white;
+    }
+
+    void CaptureCurrentPoseAndImage()
+    {
+        if (mainCamera == null)
+        {
+            statusText = "相机未配置，无法采集";
+            return;
+        }
+
+        string outputDirectory = GetCaptureOutputDirectory();
+        Directory.CreateDirectory(outputDirectory);
+
+        string baseName = $"capture_{DateTime.Now:yyyyMMdd_HHmmss_fff}";
+        string imagePath = Path.Combine(outputDirectory, baseName + ".png");
+        string posePath = Path.Combine(outputDirectory, baseName + ".json");
+
+        SaveCameraImage(imagePath);
+        SaveCameraPose(posePath);
+
+        statusText = $"已保存: {baseName}";
+        Debug.Log($"[GSViewerUI] Saved capture image={imagePath}, pose={posePath}");
+    }
+
+    void SaveCameraImage(string imagePath)
+    {
+        RenderTexture renderTexture = new RenderTexture(captureImageWidth, captureImageHeight, 24, RenderTextureFormat.ARGB32);
+        Texture2D image = new Texture2D(captureImageWidth, captureImageHeight, TextureFormat.RGB24, false);
+        RenderTexture previousTarget = mainCamera.targetTexture;
+        RenderTexture previousActive = RenderTexture.active;
+
+        try
+        {
+            mainCamera.targetTexture = renderTexture;
+            RenderTexture.active = renderTexture;
+            mainCamera.Render();
+
+            image.ReadPixels(new Rect(0, 0, captureImageWidth, captureImageHeight), 0, 0);
+            image.Apply();
+            File.WriteAllBytes(imagePath, image.EncodeToPNG());
+        }
+        finally
+        {
+            mainCamera.targetTexture = previousTarget;
+            RenderTexture.active = previousActive;
+            Destroy(renderTexture);
+            Destroy(image);
+        }
+    }
+
+    void SaveCameraPose(string posePath)
+    {
+        var frame = new CameraTrajectoryRecorder.Frame
+        {
+            frame = 0,
+            time = 0f,
+            position = ToArray(mainCamera.transform.position),
+            rotation = ToArray(mainCamera.transform.rotation),
+            forward = ToArray(mainCamera.transform.forward),
+            up = ToArray(mainCamera.transform.up),
+            right = ToArray(mainCamera.transform.right),
+            fov = mainCamera.fieldOfView,
+            near = mainCamera.nearClipPlane,
+            far = mainCamera.farClipPlane,
+            worldToCamera = ToArray(mainCamera.worldToCameraMatrix),
+            projection = ToArray(mainCamera.projectionMatrix)
+        };
+
+        var json = JsonUtility.ToJson(frame, true);
+        File.WriteAllText(posePath, json);
+    }
+
+    string GetCaptureOutputDirectory()
+    {
+        if (!string.IsNullOrWhiteSpace(captureOutputDirectory))
+            return captureOutputDirectory;
+
+        return Path.Combine(Application.dataPath, "../Captures");
+    }
+
+    static float[] ToArray(Vector3 v) => new[] { v.x, v.y, v.z };
+    static float[] ToArray(Quaternion q) => new[] { q.x, q.y, q.z, q.w };
+
+    static float[] ToArray(Matrix4x4 m)
+    {
+        return new[]
+        {
+            m.m00, m.m01, m.m02, m.m03,
+            m.m10, m.m11, m.m12, m.m13,
+            m.m20, m.m21, m.m22, m.m23,
+            m.m30, m.m31, m.m32, m.m33
+        };
     }
 
     void UpdateFPS()
@@ -440,6 +567,13 @@ public class GSViewerUI : MonoBehaviour
     {
         if (mainCamera == null)
             return;
+
+        if (!CameraRoamEnabled)
+        {
+            isMouseLooking = false;
+            isMousePanning = false;
+            return;
+        }
 
         Vector3 move = Vector3.zero;
 
@@ -470,20 +604,48 @@ public class GSViewerUI : MonoBehaviour
             isMouseLooking = !mouseOverUi;
         if (Input.GetMouseButtonUp(1))
             isMouseLooking = false;
+        if (Input.GetMouseButtonDown(2))
+            isMousePanning = !mouseOverUi;
+        if (Input.GetMouseButtonUp(2))
+            isMousePanning = false;
 
-        if (!Input.GetMouseButton(1) || !isMouseLooking || mouseOverUi)
-            return;
+        if (Input.GetMouseButton(2) && isMousePanning && !mouseOverUi)
+        {
+            float panSpeed = cameraPanSpeed;
+            if (Input.GetKey(KeyCode.LeftShift))
+                panSpeed *= Mathf.Max(1f, cameraSpeedBoostMultiplier);
 
-        cameraYaw += Input.GetAxis("Mouse X") * cameraRotateSpeed * Time.deltaTime;
-        cameraPitch -= Input.GetAxis("Mouse Y") * cameraRotateSpeed * Time.deltaTime;
-        cameraPitch = Mathf.Clamp(cameraPitch, -cameraPitchLimit, cameraPitchLimit);
-        mainCamera.transform.rotation = Quaternion.Euler(cameraPitch, cameraYaw, 0f);
+            float panX = Input.GetAxis("Mouse X");
+            float panY = Input.GetAxis("Mouse Y");
+            mainCamera.transform.position -=
+                (mainCamera.transform.right * panX + mainCamera.transform.up * panY) * panSpeed;
+        }
+
+        if (Input.GetMouseButton(1) && isMouseLooking && !mouseOverUi)
+        {
+            cameraYaw += Input.GetAxis("Mouse X") * cameraRotateSpeed * Time.deltaTime;
+            cameraPitch -= Input.GetAxis("Mouse Y") * cameraRotateSpeed * Time.deltaTime;
+            cameraPitch = Mathf.Clamp(cameraPitch, -cameraPitchLimit, cameraPitchLimit);
+            mainCamera.transform.rotation = Quaternion.Euler(cameraPitch, cameraYaw, 0f);
+        }
     }
 
     bool IsMouseOverUiWindow()
     {
         Vector2 guiMousePos = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
-        return controlWindowRect.Contains(guiMousePos) || infoWindowRect.Contains(guiMousePos);
+        return controlWindowRect.Contains(guiMousePos) || infoWindowRect.Contains(guiMousePos) ||
+               (hasExternalUiRect && externalUiRect.Contains(guiMousePos));
+    }
+
+    public void SetExternalUiRect(Rect rect)
+    {
+        externalUiRect = rect;
+        hasExternalUiRect = true;
+    }
+
+    public void ClearExternalUiRect()
+    {
+        hasExternalUiRect = false;
     }
 
     void SyncCameraAnglesFromTransform()
@@ -496,6 +658,7 @@ public class GSViewerUI : MonoBehaviour
         cameraPitch = NormalizeAngle(euler.x);
         cameraPitch = Mathf.Clamp(cameraPitch, -cameraPitchLimit, cameraPitchLimit);
         isMouseLooking = false;
+        isMousePanning = false;
     }
 
     float NormalizeAngle(float angle)
@@ -617,6 +780,8 @@ public class GSViewerUI : MonoBehaviour
             return;
         }
 
+        RefreshGaussianDataForMainCamera();
+
         int count = Mathf.Min(splatRenderer.splatCount, splatRenderer.GpuView.count);
         var viewData = new GpuSplatViewData[count];
         splatRenderer.GpuView.GetData(viewData, 0, 0, count);
@@ -646,6 +811,15 @@ public class GSViewerUI : MonoBehaviour
         splatRenderer.DebugHighlightSplats(selected);
         boxSelectText = $"高亮 {selected.Count:N0} / {count:N0}";
         statusText = selected.Count > 0 ? $"框选高亮 {selected.Count:N0} 个高斯" : "框选未命中";
+    }
+
+    void RefreshGaussianDataForMainCamera()
+    {
+        using (var cmd = new CommandBuffer { name = "MainCameraGsSelectionRefresh" })
+        {
+            splatRenderer.PublicCalcViewData(cmd, mainCamera);
+            Graphics.ExecuteCommandBuffer(cmd);
+        }
     }
 
     Rect BuildScreenRect(Vector2 a, Vector2 b)

@@ -26,7 +26,7 @@ public class GsPixelPicker : MonoBehaviour
     public float alphaCutoff = 1.0f / 255.0f;
     [Tooltip("Accumulated alpha treated as the front visible surface. Lower values pick shallower/front layers; higher values pick deeper blended layers.")]
     [Range(0f, 1f)] public float surfaceAlpha = 0.55f;
-    [Tooltip("Normally keep this off. Manual view refresh outside the render pass can use stale/wrong Unity camera matrices and pick offscreen splats.")]
+    [Tooltip("Refresh sorting and view data for the target Camera before picking. Enable this when another Camera can render the same Gaussian renderer.")]
     public bool refreshViewDataOnPick = false;
     [Tooltip("Match RenderGaussianSplats.shader backbuffer Y flip. Keep enabled for the current built-in pipeline viewer.")]
     public bool flipYForBackbuffer = true;
@@ -352,6 +352,7 @@ public class GsPixelPicker : MonoBehaviour
     {
         using (var cmd = new CommandBuffer { name = "AccurateGsPickRefresh" })
         {
+            splatRenderer.PublicSortPoints(cmd, targetCamera);
             splatRenderer.PublicCalcViewData(cmd, targetCamera);
             Graphics.ExecuteCommandBuffer(cmd);
         }
