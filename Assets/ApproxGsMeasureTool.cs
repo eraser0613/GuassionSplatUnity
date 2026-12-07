@@ -22,6 +22,8 @@ public class ApproxGsMeasureTool : MonoBehaviour
 
     private Vector3? pointA;
     private Vector3? pointB;
+    public float? MeasuredDistance => pointA.HasValue && pointB.HasValue
+        ? Vector3.Distance(pointA.Value, pointB.Value) : (float?)null;
     private GameObject markerA;
     private GameObject markerB;
 
@@ -60,10 +62,10 @@ public class ApproxGsMeasureTool : MonoBehaviour
 
     void Update()
     {
-        if (Input.GetMouseButtonDown(0) && viewerUI != null && viewerUI.IsPickMode)
+        if (Input.GetMouseButtonDown(0) && viewerUI != null && viewerUI.IsPickMode && !viewerUI.IsPointerOverUI())
             TryPick();
 
-        if (Input.GetKeyDown(KeyCode.R))
+        if (Input.GetKeyDown(KeyCode.R) && (viewerUI == null || !viewerUI.IsTextEntryActive))
             ResetMeasurement();
     }
 
@@ -131,11 +133,12 @@ public class ApproxGsMeasureTool : MonoBehaviour
 
         bool ok = false;
         Vector3 hitWorld = Vector3.zero;
+        Vector2 scenePixel = viewerUI != null ? viewerUI.ScreenToScenePixel(Input.mousePosition) : (Vector2)Input.mousePosition;
 
         // 1) 优先使用与渲染贡献一致的像素级 picker
         if (picker != null)
         {
-            ok = picker.TryPickDetailed(Input.mousePosition, out GsPixelPicker.PickResult pick);
+            ok = picker.TryPickDetailed(scenePixel, out GsPixelPicker.PickResult pick);
             hitWorld = pick.worldPosition;
             if (ok)
                 Debug.Log($"Accurate pick: {pick.diagnostic}");
@@ -144,7 +147,7 @@ public class ApproxGsMeasureTool : MonoBehaviour
         // 2) 如果 picker 失败，按需退回旧的 bounds/chunk picking
         if (!ok && fallbackToBoundsIfPickerFails)
         {
-            Ray ray = targetCamera.ScreenPointToRay(Input.mousePosition);
+            Ray ray = targetCamera.ScreenPointToRay(scenePixel);
 
             ok = TryPickFromChunks(ray, out hitWorld);
             if (!ok)

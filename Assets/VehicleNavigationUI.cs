@@ -22,7 +22,6 @@ public class VehicleNavigationUI : MonoBehaviour
     [Range(90, 720)] public int feedHeight = 540;
     [Range(1f, 30f)] public float feedFrameRate = 10f;
     public bool flipFeedVertically = false;
-    public Rect vehicleWindowRect = new Rect(10f, 10f, 430f, 430f);
 
     [Header("Trajectory")]
     public string trajectoryOutputDirectory = "";
@@ -34,18 +33,12 @@ public class VehicleNavigationUI : MonoBehaviour
     string statusText = "就绪";
     bool initialized;
     float nextFeedRenderTime;
-    GUIStyle centeredLabelStyle;
 
     void Start()
     {
         ResolveReferences();
         SetupOnboardCamera();
         ApplyControlMode(VehicleControlMode.ViewerCamera);
-        NormalizeWindowRect();
-        vehicleWindowRect.x = Mathf.Max(10f, Screen.width - vehicleWindowRect.width - 10f);
-        vehicleWindowRect.y = Mathf.Max(10f, Screen.height - vehicleWindowRect.height - 10f);
-        if (viewerUI != null)
-            viewerUI.SetExternalUiRect(vehicleWindowRect);
         initialized = true;
     }
 
@@ -60,14 +53,18 @@ public class VehicleNavigationUI : MonoBehaviour
 
     void Update()
     {
-        if (Input.GetKeyDown(KeyCode.Tab))
+        if (vehicle != null)
+            vehicle.SetInputEnabled(currentMode == VehicleControlMode.Vehicle && (viewerUI == null || !viewerUI.IsTextEntryActive));
+        if (Input.GetKeyDown(KeyCode.L) && viewerUI != null && !viewerUI.IsTextEntryActive && viewerUI.sceneLighting != null)
+            viewerUI.sceneLighting.headlights = !viewerUI.sceneLighting.headlights;
+        if (Input.GetKeyDown(KeyCode.Tab) && (viewerUI == null || !viewerUI.IsTextEntryActive))
         {
             ApplyControlMode(currentMode == VehicleControlMode.ViewerCamera
                 ? VehicleControlMode.Vehicle
                 : VehicleControlMode.ViewerCamera);
         }
 
-        if (feedVisible && onboardCamera != null && vehicleRenderTexture != null &&
+        if (feedVisible && (viewerUI == null || viewerUI.IsNavigationPanelOpen) && onboardCamera != null && vehicleRenderTexture != null &&
             Time.unscaledTime >= nextFeedRenderTime)
         {
             onboardCamera.Render();
@@ -75,97 +72,68 @@ public class VehicleNavigationUI : MonoBehaviour
         }
     }
 
-    void OnGUI()
+    public void DrawDockedControls(ViewerUIStyle style)
     {
-        vehicleWindowRect = GUI.Window(GetInstanceID(), vehicleWindowRect, DrawVehicleWindow, "虚拟导航 / 车载视角");
-        if (viewerUI != null)
-            viewerUI.SetExternalUiRect(vehicleWindowRect);
-    }
-
-    void DrawVehicleWindow(int windowId)
-    {
-        GUILayout.BeginVertical();
-        GUILayout.Space(4f);
-        GUILayout.Label($"控制模式: {(currentMode == VehicleControlMode.Vehicle ? "车辆驾驶" : "自由相机")}");
-        GUILayout.Label($"车辆速度: {(vehicle != null ? vehicle.SignedSpeed : 0f):F2} m/s");
-
+        GUILayout.Label("控制模式", style.Section);
         GUILayout.BeginHorizontal();
-        if (GUILayout.Button("自由相机", GUILayout.Height(28f)))
+        if (GUILayout.Button("自由相机", currentMode == VehicleControlMode.ViewerCamera ? style.Selected : GUI.skin.button))
             ApplyControlMode(VehicleControlMode.ViewerCamera);
-        if (GUILayout.Button("驾驶车辆", GUILayout.Height(28f)))
+        if (GUILayout.Button("操控机器狗", currentMode == VehicleControlMode.Vehicle ? style.Selected : GUI.skin.button))
             ApplyControlMode(VehicleControlMode.Vehicle);
-        if (GUILayout.Button("重置车辆", GUILayout.Height(28f)) && vehicle != null)
+        GUILayout.EndHorizontal();
+        GUILayout.Label($"当前速度  {(vehicle != null ? vehicle.SignedSpeed : 0f):F1} m/s", style.Muted);
+        GUILayout.Label("Go2 巡检画面", style.Section);
+        bool requestedFeed = GUILayout.Toggle(feedVisible, "显示实时预览");
+        if (requestedFeed != feedVisible) SetFeedVisible(requestedFeed);
+        if (feedVisible)
+        {
+            Rect rect = GUILayoutUtility.GetAspectRect(16f / 9f, GUILayout.ExpandWidth(true));
+            ViewerUIStyle.Fill(rect, style.Background);
+            if (vehicleRenderTexture != null)
+                GUI.DrawTextureWithTexCoords(rect, vehicleRenderTexture,
+                    flipFeedVertically ? new Rect(0, 1, 1, -1) : new Rect(0, 0, 1, 1), false);
+        }
+        if (GUILayout.Button("重置机器狗") && vehicle != null)
         {
             vehicle.ResetVehicle();
-            statusText = "车辆已重置";
+            statusText = "机器狗已重置";
         }
-        GUILayout.EndHorizontal();
-
-        bool requestedFeedVisible = GUILayout.Toggle(feedVisible, "显示车载实时画面");
-        if (requestedFeedVisible != feedVisible)
-            SetFeedVisible(requestedFeedVisible);
-
-        Rect feedRect = GUILayoutUtility.GetRect(400f, 225f, GUILayout.ExpandWidth(true));
-        GUI.Box(feedRect, GUIContent.none);
-        if (feedVisible && vehicleRenderTexture != null)
+        GaussianSceneLighting lighting = viewerUI != null ? viewerUI.sceneLighting : null;
+        if (lighting != null)
         {
-            Rect textureCoords = flipFeedVertically
-                ? new Rect(0f, 1f, 1f, -1f)
-                : new Rect(0f, 0f, 1f, 1f);
-            GUI.DrawTextureWithTexCoords(feedRect, vehicleRenderTexture, textureCoords, false);
-        }
-        else
-            GUI.Label(feedRect, "车载画面已关闭", CenteredLabelStyle());
-
-        GUILayout.BeginHorizontal();
-        if (trajectoryRecorder != null && trajectoryRecorder.IsRecording)
-        {
-            GUI.color = Color.red;
-            if (GUILayout.Button("停止记录", GUILayout.Height(28f)))
+            GUILayout.Label("巡检灯光", style.Section);
+            lighting.headlights = GUILayout.Toggle(lighting.headlights, "开启前照灯  ·  L");
+            if (lighting.headlights)
             {
-                trajectoryRecorder.StopRecording();
-                statusText = $"记录已停止，共 {trajectoryRecorder.FrameCount} 帧";
-            }
-            GUI.color = Color.white;
-        }
-        else
-        {
-            if (GUILayout.Button("开始记录", GUILayout.Height(28f)) && trajectoryRecorder != null)
-            {
-                trajectoryRecorder.targetCamera = onboardCamera;
-                trajectoryRecorder.StartRecording();
-                statusText = "正在记录车载轨迹";
+                GUILayout.Label($"灯光亮度  {lighting.headlightIntensity:F2}", style.Muted);
+                lighting.headlightIntensity = GUILayout.HorizontalSlider(lighting.headlightIntensity, 0f, 2f);
+                GUILayout.Label($"照射距离  {lighting.headlightRange:F0} m", style.Muted);
+                lighting.headlightRange = GUILayout.HorizontalSlider(lighting.headlightRange, 3f, 60f);
             }
         }
-
-        bool previousEnabled = GUI.enabled;
-        GUI.enabled = trajectoryRecorder != null && trajectoryRecorder.FrameCount > 0;
-        if (GUILayout.Button("保存轨迹", GUILayout.Height(28f)))
-            SaveTrajectory();
-        GUI.enabled = previousEnabled;
-        GUILayout.EndHorizontal();
-
-        int frameCount = trajectoryRecorder != null ? trajectoryRecorder.FrameCount : 0;
-        GUILayout.Label($"轨迹帧数: {frameCount} | Tab 切换控制模式");
-        GUILayout.Label($"状态: {statusText}");
-        GUILayout.EndVertical();
-        GUI.DragWindow(new Rect(0f, 0f, 10000f, 24f));
+        GUILayout.Label("轨迹记录", style.Section);
+        bool recording = trajectoryRecorder != null && trajectoryRecorder.IsRecording;
+        if (GUILayout.Button(recording ? "停止记录" : "开始记录", recording ? style.Selected : GUI.skin.button) && trajectoryRecorder != null)
+        {
+            if (recording) trajectoryRecorder.StopRecording();
+            else { trajectoryRecorder.targetCamera = onboardCamera; trajectoryRecorder.StartRecording(); }
+            statusText = recording ? "记录已停止" : "正在记录巡检轨迹";
+        }
+        bool enabled = GUI.enabled;
+        GUI.enabled = enabled && trajectoryRecorder != null && trajectoryRecorder.FrameCount > 0;
+        if (GUILayout.Button("保存轨迹")) SaveTrajectory();
+        GUI.enabled = enabled;
+        GUILayout.Label($"已记录 {(trajectoryRecorder != null ? trajectoryRecorder.FrameCount : 0)} 帧", style.Muted);
+        GUILayout.Space(12);
+        GUILayout.Label("W / S 前后  ·  A / D 转向\nSpace 制动  ·  Tab 切换模式", style.Muted);
+        GUILayout.Label(statusText, style.Muted);
     }
-
     void ResolveReferences()
     {
         if (viewerUI == null)
             viewerUI = FindObjectOfType<GSViewerUI>();
         if (vehicle == null)
             vehicle = FindObjectOfType<SimpleVehicleController>();
-    }
-
-    void NormalizeWindowRect()
-    {
-        if (vehicleWindowRect.width <= 0f)
-            vehicleWindowRect.width = 430f;
-        if (vehicleWindowRect.height <= 0f)
-            vehicleWindowRect.height = 430f;
     }
 
     void SetupOnboardCamera()
@@ -194,7 +162,7 @@ public class VehicleNavigationUI : MonoBehaviour
 
         if (onboardCamera == Camera.main)
         {
-            statusText = "车载相机不能使用 Main Camera";
+            statusText = "巡检相机不能使用 Main Camera";
             Debug.LogError("[VehicleNavigationUI] Onboard camera must be a dedicated untagged Camera.");
             onboardCamera = null;
             return;
@@ -234,7 +202,7 @@ public class VehicleNavigationUI : MonoBehaviour
             viewerUI.CameraRoamEnabled = mode == VehicleControlMode.ViewerCamera;
         if (vehicle != null)
             vehicle.SetInputEnabled(mode == VehicleControlMode.Vehicle);
-        statusText = mode == VehicleControlMode.Vehicle ? "车辆驾驶已启用" : "自由相机已启用";
+        statusText = mode == VehicleControlMode.Vehicle ? "机器狗操控已启用" : "自由相机已启用";
     }
 
     void SetFeedVisible(bool visible)
@@ -305,18 +273,6 @@ public class VehicleNavigationUI : MonoBehaviour
             statusText = $"轨迹保存失败: {exception.Message}";
             Debug.LogException(exception);
         }
-    }
-
-    GUIStyle CenteredLabelStyle()
-    {
-        if (centeredLabelStyle == null)
-        {
-            centeredLabelStyle = new GUIStyle(GUI.skin.label)
-            {
-                alignment = TextAnchor.MiddleCenter
-            };
-        }
-        return centeredLabelStyle;
     }
 
     void OnDisable()

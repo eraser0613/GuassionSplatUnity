@@ -21,6 +21,9 @@ public class SimpleVehicleController : MonoBehaviour
     [Min(0f)] public float collisionSkin = 0.05f;
 
     [Header("Runtime Visual")]
+    [Tooltip("Optional static visual. Only its appearance is replaced; movement and collision settings stay unchanged.")]
+    public GameObject visualPrefab;
+    public Vector3 visualLocalOffset;
     public bool createSimpleVisual = true;
     public Color bodyColor = new Color(0.9f, 0.18f, 0.08f, 1f);
 
@@ -43,7 +46,7 @@ public class SimpleVehicleController : MonoBehaviour
         if (navigationSurface == null)
             navigationSurface = FindObjectOfType<GroundNavigationSurface>();
 
-        if (createSimpleVisual)
+        if (visualPrefab != null || createSimpleVisual)
             EnsureVisualHierarchy();
     }
 
@@ -266,6 +269,15 @@ public class SimpleVehicleController : MonoBehaviour
         Transform existing = transform.Find("VehicleVisual");
         if (existing != null)
             return;
+
+        if (visualPrefab != null)
+        {
+            generatedVisualRoot = Instantiate(visualPrefab, transform, false);
+            generatedVisualRoot.name = "VehicleVisual";
+            generatedVisualRoot.transform.localPosition = visualLocalOffset;
+            EnsureCameraMount();
+            return;
+        }
 
         generatedVisualRoot = new GameObject("VehicleVisual");
         Transform visualRoot = generatedVisualRoot.transform;

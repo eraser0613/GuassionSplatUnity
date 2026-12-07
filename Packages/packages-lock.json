@@ -52,7 +52,7 @@
       "url": "https://packages.unity.com"
     },
     "org.nesnausk.gaussian-splatting": {
-      "version": "file:../../../package",
+      "version": "file:../LocalPackages/GaussianSplatting",
       "depth": 0,
       "source": "local",
       "dependencies": {

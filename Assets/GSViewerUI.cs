@@ -10,7 +10,7 @@ using GaussianSplatting.Runtime;
 /// <summary>
 /// 3DGS查看器前端界面控制器（使用IMGUI，无需UI包）
 /// </summary>
-public class GSViewerUI : MonoBehaviour
+public partial class GSViewerUI : MonoBehaviour
 {
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct GpuSplatViewData
@@ -26,6 +26,10 @@ public class GSViewerUI : MonoBehaviour
     public GaussianSplatRenderer splatRenderer;
     public Camera mainCamera;
     public GsPixelPicker pixelPicker;
+
+    [Header("Weather")]
+    public LightweightWeatherController weatherController;
+    public GaussianSceneLighting sceneLighting;
 
     [Header("Training")]
     public TrainingClient trainingClient;
@@ -48,7 +52,7 @@ public class GSViewerUI : MonoBehaviour
     public Color pickMarkerColor = Color.yellow;
 
     [Header("Pick Debug Visualization")]
-    public bool showPickDebug = true;
+    public bool showPickDebug = false;
     public float debugRayLength = 100f;
     public float debugRayWidth = 0.025f;
     public float debugSurfaceLineWidth = 0.045f;
@@ -84,10 +88,6 @@ public class GSViewerUI : MonoBehaviour
     private Vector2 boxSelectStart;
     private Vector2 boxSelectEnd;
     private string boxSelectText = "未框选";
-    private int frameCount = 0;
-    private float fps = 0f;
-    private float fpsUpdateInterval = 0.5f;
-    private float fpsAccumulator = 0f;
     private string pickResultText = "等待点击...";
     private string statusText = "就绪";
 
@@ -98,8 +98,7 @@ public class GSViewerUI : MonoBehaviour
     private int iterationsInput = 7000;
 
     // UI窗口位置
-    private Rect controlWindowRect = new Rect(10, 10, 220, 660);
-    private Rect infoWindowRect = new Rect(Screen.width - 430, 10, 420, 520);
+    private static readonly string[] weatherModeLabels = { "关闭", "下雨", "下雪" };
     private Rect externalUiRect;
     private bool hasExternalUiRect;
 
@@ -146,6 +145,11 @@ public class GSViewerUI : MonoBehaviour
         if (trainingClient == null)
             trainingClient = FindObjectOfType<TrainingClient>();
 
+        if (weatherController == null)
+            weatherController = GetComponent<LightweightWeatherController>();
+        if (sceneLighting == null)
+            sceneLighting = GetComponent<GaussianSceneLighting>();
+
         // Register training complete callback
         if (trainingClient != null)
         {
@@ -176,286 +180,72 @@ public class GSViewerUI : MonoBehaviour
 
     void Update()
     {
-        UpdateFPS();
+        UpdateWorkspace();
         HandleCameraRoamInput();
         HandleMouseInput();
     }
 
-    void OnGUI()
+    void DrawWeatherControls()
     {
-        DrawPickScreenMarker();
-        DrawPickDebugLabels();
-        DrawBoxSelectionOverlay();
+        if (weatherController == null)
+            return;
 
-        // 绘制控制面板
-        controlWindowRect = GUI.Window(0, controlWindowRect, DrawControlWindow, "3DGS 查看器");
-
-        // 绘制信息面板
-        infoWindowRect = GUI.Window(1, infoWindowRect, DrawInfoWindow, "信息面板");
-    }
-
-    void DrawControlWindow(int windowID)
-    {
-        GUILayout.BeginVertical();
-        GUILayout.Space(10);
-
-        // === 点选测距功能 ===
-        GUILayout.Label("测量工具", GUI.skin.box);
-        GUILayout.Space(5);
-
-        GUI.color = isPickMode ? Color.green : Color.white;
-        if (GUILayout.Button(isPickMode ? "● 点选中 (点击场景)" : "点选测距", GUILayout.Height(35)))
-        {
-            TogglePickMode();
-        }
-        GUI.color = Color.white;
-
-        GUI.color = isBoxSelectMode ? Color.green : Color.white;
-        if (GUILayout.Button(isBoxSelectMode ? "● 框选中 (拖拽场景)" : "2D框选高亮", GUILayout.Height(30)))
-        {
-            ToggleBoxSelectMode();
-        }
-        GUI.color = Color.white;
-
-        if (GUILayout.Button("清除高亮", GUILayout.Height(24)))
-        {
-            ClearSelectionHighlight();
-        }
-
-        GUILayout.Label($"框选: {boxSelectText}");
-
-        showPickDebug = GUILayout.Toggle(showPickDebug, "显示拾取调试: 射线/候选高斯/数值");
-
-        if (pixelPicker != null)
-        {
-            GUILayout.Space(5);
-            GUILayout.Label("选点模式");
-            bool pointCloudMode = pixelPicker.pickMode == GsPixelPicker.PickMode.PointCloudCenter;
-            bool newPointCloudMode = GUILayout.Toggle(pointCloudMode, "点云中心选点（忽略椭球/透明混合）");
-            pixelPicker.pickMode = newPointCloudMode ? GsPixelPicker.PickMode.PointCloudCenter : GsPixelPicker.PickMode.RenderContribution;
-
-            if (pixelPicker.pickMode == GsPixelPicker.PickMode.RenderContribution)
-            {
-                GUILayout.Label($"Surface Alpha: {pixelPicker.surfaceAlpha:F2}");
-                pixelPicker.surfaceAlpha = GUILayout.HorizontalSlider(pixelPicker.surfaceAlpha, 0f, 1f, GUILayout.Height(20));
-            }
-            else
-            {
-                GUILayout.Label($"Ray Max Dist: {pixelPicker.pointCloudMaxRayDistance:F3}");
-                pixelPicker.pointCloudMaxRayDistance = GUILayout.HorizontalSlider(pixelPicker.pointCloudMaxRayDistance, 0.001f, 0.5f, GUILayout.Height(20));
-            }
-        }
-
-        if (isPickMode)
-        {
-            GUILayout.Label("提示: 在3D场景中点击进行测距", GUI.skin.label);
-        }
-
-        GUILayout.Space(10);
-
-        // === 视角控制 ===
-        GUILayout.Label("视角控制", GUI.skin.box);
-        GUILayout.Space(5);
-
-        // 重置视角按钮
-        if (GUILayout.Button("重置视角", GUILayout.Height(30)))
-        {
-            ResetCameraView();
-        }
-
-        GUILayout.Label(CameraRoamEnabled
-            ? "自由相机模式: 右键旋转，中键平移，WASD移动"
-            : "车辆模式: 主相机移动已暂停", GUI.skin.label);
-
-        GUILayout.Space(10);
-
-        // === 当前位姿采集 ===
-        GUILayout.Label("位姿+图像采集", GUI.skin.box);
-        GUILayout.Space(5);
-        DrawCaptureControls();
-
-        GUILayout.Space(10);
-
-        // === 显示控制 ===
-        GUILayout.Label("显示控制", GUI.skin.box);
-        GUILayout.Space(5);
-
-        string toggleText = splatRenderer != null && splatRenderer.enabled ? "隐藏点云" : "显示点云";
-        if (GUILayout.Button(toggleText, GUILayout.Height(30)))
-        {
-            TogglePointCloud();
-        }
-
-        GUILayout.Space(10);
-
-        // === 训练控制 ===
-        GUILayout.Label("3DGS 训练", GUI.skin.box);
-        GUILayout.Space(5);
-
-        // Data path input
-        GUILayout.Label("数据路径:", GUILayout.Height(18));
-        dataPathInput = GUILayout.TextField(dataPathInput, GUILayout.Height(20));
-
-        // Iterations input
+        GUILayout.Label("天气变化会同步影响天空、积雪和水坑反射。", uiStyle.Muted);
+        GUILayout.Label("天气模式", uiStyle.Section);
+        bool previousEnabled = GUI.enabled;
+        GUI.enabled = previousEnabled && weatherController.isActiveAndEnabled;
+        int selectedMode = (int)weatherController.Mode;
         GUILayout.BeginHorizontal();
-        GUILayout.Label("迭代次数:", GUILayout.Width(65));
-        string itersStr = GUILayout.TextField(iterationsInput.ToString(), GUILayout.Height(20));
-        if (int.TryParse(itersStr, out int parsedIters) && parsedIters > 0)
-            iterationsInput = parsedIters;
+        for (int i = 0; i < weatherModeLabels.Length; i++)
+            if (GUILayout.Button(i == 0 ? "晴天" : weatherModeLabels[i], selectedMode == i ? uiStyle.Selected : GUI.skin.button)) selectedMode = i;
         GUILayout.EndHorizontal();
+        if (selectedMode != (int)weatherController.Mode)
+            weatherController.SetWeather((LightweightWeatherController.WeatherMode)selectedMode);
 
-        // Mock toggle
-        mockTraining = GUILayout.Toggle(mockTraining, "Mock模式(测试)");
-
-        GUILayout.Space(3);
-
-        // Connection + training buttons
-        if (trainingClient != null)
+        GUILayout.Label($"降水强度  {weatherController.Intensity:P0}", uiStyle.Section);
+        float intensity = GUILayout.HorizontalSlider(weatherController.Intensity, 0f, 1f);
+        if (!Mathf.Approximately(intensity, weatherController.Intensity))
+            weatherController.SetIntensity(intensity);
+        GUILayout.Space(12);
+        if (sceneLighting != null)
         {
-            bool isConnected = trainingClient.State != TrainingClient.TrainingState.Idle
-                            && trainingClient.State != TrainingClient.TrainingState.Error;
-            bool isTraining = trainingClient.State == TrainingClient.TrainingState.Training;
-
-            if (!isConnected)
+            sceneLighting.weatherDimming = GUILayout.Toggle(sceneLighting.weatherDimming, "场景随天气变暗");
+            if (sceneLighting.weatherDimming)
             {
-                if (GUILayout.Button("连接服务器", GUILayout.Height(28)))
-                {
-                    trainingClient.Connect();
-                    statusText = trainingClient.StatusMessage;
-                }
+                GUILayout.Label($"阴天暗化  {sceneLighting.overcastDarkening:P0}");
+                sceneLighting.overcastDarkening = GUILayout.HorizontalSlider(sceneLighting.overcastDarkening, 0f, 0.9f);
             }
-            else if (isTraining)
+            GUILayout.Space(12);
+        }
+        GroundWeatherController groundWeather = weatherController.groundWeather;
+        if (groundWeather != null)
+        {
+            groundWeather.surfaceEffects = GUILayout.Toggle(groundWeather.surfaceEffects, "地面积雪 / 水坑与反射");
+            if (groundWeather.surfaceEffects && weatherController.Mode == LightweightWeatherController.WeatherMode.Rain)
             {
-                // 训练中：显示停止按钮
-                GUI.color = Color.red;
-                if (GUILayout.Button("停止训练", GUILayout.Height(28)))
-                {
-                    trainingClient.StopTraining();
-                    statusText = "正在停止...";
-                }
-                GUI.color = Color.white;
+                GUILayout.Label($"积水覆盖: {groundWeather.puddleCoverage:P0}");
+                groundWeather.puddleCoverage = GUILayout.HorizontalSlider(groundWeather.puddleCoverage, 0f, 1f);
+                GUILayout.Label($"水面反射: {groundWeather.reflectionStrength:P0}");
+                groundWeather.reflectionStrength = GUILayout.HorizontalSlider(groundWeather.reflectionStrength, 0f, 1.5f);
             }
-            else
+            else if (groundWeather.surfaceEffects && weatherController.Mode == LightweightWeatherController.WeatherMode.Snow)
             {
-                // 已连接未训练：显示开始按钮
-                GUI.color = Color.green;
-                if (GUILayout.Button("开始训练", GUILayout.Height(28)))
-                {
-                    trainingClient.StartTraining(dataPathInput, outputDirInput, mockTraining, iterationsInput);
-                }
-                GUI.color = Color.white;
-            }
-
-            // Show training progress
-            if (isTraining)
-            {
-                GUILayout.Space(5);
-
-                // Progress bar
-                float progress = trainingClient.Progress / 100f;
-                Rect progressRect = GUILayoutUtility.GetRect(18, 22, GUILayout.ExpandWidth(true));
-                DrawProgressBar(progressRect, progress, trainingClient.Progress);
-
-                // Iteration count
-                if (trainingClient.TotalIterations > 0)
-                {
-                    GUILayout.Label(
-                        $"迭代: {trainingClient.CurrentIteration} / {trainingClient.TotalIterations}",
-                        GUILayout.Height(16));
-                }
-
-                // Loss display
-                if (trainingClient.CurrentLoss > 0f)
-                {
-                    GUILayout.Label($"Loss: {trainingClient.CurrentLoss:F5}", GUILayout.Height(16));
-                }
-
-                // Extra info
-                if (!string.IsNullOrEmpty(trainingClient.ProgressInfo))
-                {
-                    GUILayout.Label(trainingClient.ProgressInfo, GUILayout.Height(16));
-                }
-            }
-            else if (trainingClient.State != TrainingClient.TrainingState.Idle)
-            {
-                GUILayout.Label(trainingClient.StatusMessage, GUILayout.Height(18));
+                GUILayout.Label($"积雪覆盖: {groundWeather.snowCoverage:P0}");
+                groundWeather.snowCoverage = GUILayout.HorizontalSlider(groundWeather.snowCoverage, 0f, 1f);
+                GUILayout.Label($"雪层起伏: {groundWeather.snowThickness * 100f:F0} cm");
+                groundWeather.snowThickness = GUILayout.HorizontalSlider(groundWeather.snowThickness, 0.02f, 0.15f);
             }
         }
-        else
-        {
-            GUILayout.Label("TrainingClient 未配置");
-        }
-
-        GUILayout.Space(10);
-
-        // === 状态显示 ===
-        GUILayout.Label($"状态: {statusText}");
-
-        GUILayout.EndVertical();
-
-        // 允许窗口拖动
-        GUI.DragWindow();
-    }
-
-    void DrawInfoWindow(int windowID)
-    {
-        GUILayout.BeginVertical();
-        GUILayout.Space(10);
-
-        // 高斯点数
-        int splatCount = splatRenderer != null ? splatRenderer.splatCount : 0;
-        GUILayout.Label($"高斯点数: {splatCount:N0}");
-
-        GUILayout.Space(5);
-
-        // FPS
-        GUILayout.Label($"FPS: {fps:F1}");
-
-        GUILayout.Space(5);
-
-        // 频标位置
-        Vector2 mousePos = Input.mousePosition;
-        GUILayout.Label($"鼠标: ({mousePos.x:F0}, {mousePos.y:F0})");
-
-        GUILayout.Space(10);
-
-        // 拾取结果
-        GUILayout.Label("拾取结果 / 选择理由:", GUILayout.Height(20));
-
-        // 使用文本框显示多行结果
-        GUIStyle textStyle = new GUIStyle(GUI.skin.textArea);
-        textStyle.wordWrap = true;
-        pickResultText = GUILayout.TextArea(pickResultText, textStyle, GUILayout.Height(260));
-
-        GUILayout.Space(10);
-
-        // 使用说明
-        GUILayout.Label("操作说明:", GUI.skin.box);
-        GUILayout.Label("右键拖动: 旋转视角");
-        GUILayout.Label("中键拖动: 平移视角");
-        GUILayout.Label("W/A/S/D: 前后左右移动");
-        GUILayout.Label("Q/E: 下降/上升");
-        GUILayout.Label("Left Shift: 加速移动");
-        GUILayout.Label("Tab: 自由相机 / 车辆驾驶模式");
-        GUILayout.Label("车辆模式: W/S前后，A/D转向，Space制动");
-        GUILayout.Label("点选测距: 左键点击场景");
-        GUILayout.Label("调试: 彩球在射线上；点云本体高亮为 Gaussian center");
-        GUILayout.Label("重置视角: 回到初始位置");
-
-        GUILayout.EndVertical();
-
-        // 允许窗口拖动
-        GUI.DragWindow();
+        GUI.enabled = previousEnabled;
+        GUILayout.Space(10f);
     }
 
     void DrawCaptureControls()
     {
         GUILayout.Label($"分辨率: {captureImageWidth} x {captureImageHeight}");
 
-        GUI.color = Color.green;
-        if (GUILayout.Button("记录当前位姿 + 图像", GUILayout.Height(32)))
+        if (GUILayout.Button("保存图像与位姿", uiStyle.Selected, GUILayout.Height(36)))
             CaptureCurrentPoseAndImage();
-        GUI.color = Color.white;
     }
 
     void CaptureCurrentPoseAndImage()
@@ -550,53 +340,39 @@ public class GSViewerUI : MonoBehaviour
         };
     }
 
-    void UpdateFPS()
-    {
-        frameCount++;
-        fpsAccumulator += Time.deltaTime;
-
-        if (fpsAccumulator >= fpsUpdateInterval)
-        {
-            fps = frameCount / fpsAccumulator;
-            frameCount = 0;
-            fpsAccumulator = 0f;
-        }
-    }
-
     void HandleCameraRoamInput()
     {
-        if (mainCamera == null)
+        if (mainCamera == null || IsTextEntryActive)
             return;
 
-        if (!CameraRoamEnabled)
+        bool cameraInputBlocked = !CameraRoamEnabled;
+
+        // WASD movement and panning are blocked in vehicle mode; right-click look is always allowed
+        if (!cameraInputBlocked)
         {
-            isMouseLooking = false;
-            isMousePanning = false;
-            return;
-        }
+            Vector3 move = Vector3.zero;
 
-        Vector3 move = Vector3.zero;
+            if (Input.GetKey(KeyCode.W))
+                move += mainCamera.transform.forward;
+            if (Input.GetKey(KeyCode.S))
+                move -= mainCamera.transform.forward;
+            if (Input.GetKey(KeyCode.A))
+                move -= mainCamera.transform.right;
+            if (Input.GetKey(KeyCode.D))
+                move += mainCamera.transform.right;
+            if (Input.GetKey(KeyCode.Q))
+                move -= Vector3.up;
+            if (Input.GetKey(KeyCode.E))
+                move += Vector3.up;
 
-        if (Input.GetKey(KeyCode.W))
-            move += mainCamera.transform.forward;
-        if (Input.GetKey(KeyCode.S))
-            move -= mainCamera.transform.forward;
-        if (Input.GetKey(KeyCode.A))
-            move -= mainCamera.transform.right;
-        if (Input.GetKey(KeyCode.D))
-            move += mainCamera.transform.right;
-        if (Input.GetKey(KeyCode.Q))
-            move -= Vector3.up;
-        if (Input.GetKey(KeyCode.E))
-            move += Vector3.up;
+            if (move.sqrMagnitude > 0f)
+            {
+                float speed = cameraMoveSpeed;
+                if (Input.GetKey(KeyCode.LeftShift))
+                    speed *= Mathf.Max(1f, cameraSpeedBoostMultiplier);
 
-        if (move.sqrMagnitude > 0f)
-        {
-            float speed = cameraMoveSpeed;
-            if (Input.GetKey(KeyCode.LeftShift))
-                speed *= Mathf.Max(1f, cameraSpeedBoostMultiplier);
-
-            mainCamera.transform.position += move.normalized * speed * Time.deltaTime;
+                mainCamera.transform.position += move.normalized * speed * Time.deltaTime;
+            }
         }
 
         bool mouseOverUi = IsMouseOverUiWindow();
@@ -609,7 +385,7 @@ public class GSViewerUI : MonoBehaviour
         if (Input.GetMouseButtonUp(2))
             isMousePanning = false;
 
-        if (Input.GetMouseButton(2) && isMousePanning && !mouseOverUi)
+        if (!cameraInputBlocked && Input.GetMouseButton(2) && isMousePanning && !mouseOverUi)
         {
             float panSpeed = cameraPanSpeed;
             if (Input.GetKey(KeyCode.LeftShift))
@@ -632,9 +408,7 @@ public class GSViewerUI : MonoBehaviour
 
     bool IsMouseOverUiWindow()
     {
-        Vector2 guiMousePos = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
-        return controlWindowRect.Contains(guiMousePos) || infoWindowRect.Contains(guiMousePos) ||
-               (hasExternalUiRect && externalUiRect.Contains(guiMousePos));
+        return IsPointerOverUI();
     }
 
     public void SetExternalUiRect(Rect rect)
@@ -745,6 +519,7 @@ public class GSViewerUI : MonoBehaviour
             return;
         }
 
+        mousePos = ScreenToScenePixel(mousePos);
         lastPickRay = mainCamera != null ? mainCamera.ScreenPointToRay(mousePos) : default;
         if (pixelPicker.TryPickDetailed(mousePos, out GsPixelPicker.PickResult pick))
         {
@@ -780,6 +555,7 @@ public class GSViewerUI : MonoBehaviour
             return;
         }
 
+        screenRect = BuildScreenRect(ScreenToScenePixel(screenRect.min), ScreenToScenePixel(screenRect.max));
         RefreshGaussianDataForMainCamera();
 
         int count = Mathf.Min(splatRenderer.splatCount, splatRenderer.GpuView.count);
@@ -1118,12 +894,14 @@ public class GSViewerUI : MonoBehaviour
         if (!lastPickScreenPixel.HasValue || mainCamera == null)
             return;
 
-        Vector2 screen = lastPickScreenPixel.Value;
-
-        float x = screen.x;
-        float y = Screen.height - screen.y;
-        const float size = 32f;
-        const float thickness = 6f;
+        Vector3 projected = mainCamera.WorldToScreenPoint(lastPickWorldPosition);
+        if (projected.z <= 0f) return;
+        Vector2 gui = ScenePixelToGUI(projected);
+        if (!SceneDisplayRect.Contains(gui)) return;
+        float x = gui.x;
+        float y = gui.y;
+        const float size = 8f;
+        const float thickness = 2f;
 
         Color prev = GUI.color;
         GUI.color = pickMarkerColor;
@@ -1158,8 +936,10 @@ public class GSViewerUI : MonoBehaviour
             if (screen.z <= 0f)
                 continue;
 
-            float x = screen.x + 8f;
-            float y = Screen.height - screen.y;
+            Vector2 gui = ScenePixelToGUI(screen);
+            if (!SceneDisplayRect.Contains(gui)) continue;
+            float x = gui.x + 8f;
+            float y = gui.y;
             Color prevColor = GUI.color;
             GUI.color = candidate.selected ? debugSelectedColor : DebugLabelColor(candidate.ordinal);
             string label =
